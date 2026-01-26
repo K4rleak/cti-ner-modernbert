@@ -9,3 +9,5 @@ uvicorn
 fastapi
 plotly
 streamlit-agraph
+loguru
+glirel

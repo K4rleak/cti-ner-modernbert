@@ -2,77 +2,82 @@ import streamlit as st
 from transformers import pipeline, AutoTokenizer, AutoModelForTokenClassification
 import torch
 import pypdf
-import os
 import pandas as pd
-import json
-import requests
-from tqdm import tqdm
-
-# --- IMPORTY PRO VIZUALIZACI ---
-import plotly.express as px
-import plotly.graph_objects as go
-
-# --- FIX PRO WINDOWS A MODERNBERT ---
 import torch._dynamo
+import re
+
+# --- VIZUALIZACE ---
+from streamlit_agraph import agraph, Node, Edge, Config
+
+# --- GLIREL IMPORT ---
+from glirel import GLiREL
+
+# Potlačení chyb pro Windows
 torch._dynamo.config.suppress_errors = True
 
-st.set_page_config(
-    page_title="CTI Intelligence Suite", 
-    page_icon="🛡️", 
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
+st.set_page_config(page_title="CTI Intelligence Suite", page_icon="🛡️", layout="wide")
 
 # ==========================================
-# 1. GLOBAL FUNCTIONS (Cached & Utilities)
+# 1. NAČÍTÁNÍ MODELŮ
 # ==========================================
 
 @st.cache_resource
-def load_model():
+def load_ner_model():
+    """ Načte SecureModernBERT pro entity. """
     device = 0 if torch.cuda.is_available() else -1
     model_name = "attack-vector/SecureModernBERT-NER"
-    
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     model = AutoModelForTokenClassification.from_pretrained(model_name)
-
-    pipe = pipeline(
-        "ner", 
-        model=model,
-        tokenizer=tokenizer,
-        aggregation_strategy="simple",
-        device=device
-    )
+    pipe = pipeline("ner", model=model, tokenizer=tokenizer, aggregation_strategy="simple", device=device)
     return pipe
+
+@st.cache_resource
+def load_glirel_model():
+    """ Načte GLiREL pro vztahy. """
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    try:
+        model = GLiREL.from_pretrained("jackboyla/glirel-large-v0")
+        model.to(device)
+        model.eval()
+        return model
+    except Exception as e:
+        st.error(f"Nepodařilo se stáhnout model GLiREL: {e}")
+        return None
+
+# ==========================================
+# 2. LOGIKA ZPRACOVÁNÍ TEXTU
+# ==========================================
 
 def extract_text_from_pdf(uploaded_file):
     try:
         pdf_reader = pypdf.PdfReader(uploaded_file)
         text = ""
         for page in pdf_reader.pages:
-            extracted = page.extract_text()
-            if extracted: text += extracted + "\n\n"
+            t = page.extract_text()
+            if t: text += t + "\n\n"
         return text
     except Exception as e:
         st.error(f"Error reading PDF: {e}")
         return ""
 
-def analyze_long_text_batched(pipeline, text, chunk_size=4000, batch_size=8):
-    chunks = []
-    offsets = []
+def analyze_ner_batched(pipeline, text, batch_size=8):
+    """
+    Projde CELÝ text po kusech (nezkracuje ho), aby našel všechny entity.
+    """
+    chunk_size = 4000
+    results = []
     
     for i in range(0, len(text), chunk_size):
         chunk = text[i : i + chunk_size]
         if not chunk.strip(): continue
-        chunks.append(chunk)
-        offsets.append(i)
-
-    results = []
-    
-    for i, batch_results in enumerate(pipeline(chunks, batch_size=batch_size)):
-        current_offset = offsets[i]
-        for entity in batch_results:
-            entity['start'] += current_offset
-            entity['end'] += current_offset
+        
+        # Analýza kusu
+        chunk_results = pipeline(chunk)
+        
+        # Posun indexů
+        for entity in chunk_results:
+            entity['start'] += i
+            entity['end'] += i
             results.append(entity)
             
     return results
@@ -81,287 +86,279 @@ def merge_close_entities(results, original_text, max_char_distance=2):
     if not results: return []
     merged = []
     current = results[0].copy()
-
     for next_entity in results[1:]:
         gap_start = current['end']
         gap_end = next_entity['start']
-        
         if gap_start > gap_end: gap_start = gap_end
-        
         gap_text = original_text[gap_start:gap_end]
         
         if (current['entity_group'] == next_entity['entity_group'] and 
             len(gap_text) <= max_char_distance and 
-            "." not in gap_text and
-            "," not in gap_text):
-            
+            "." not in gap_text and "," not in gap_text):
             current['end'] = next_entity['end']
-            current['score'] = float(max(current['score'], next_entity['score']))
+            current['score'] = max(current['score'], next_entity['score'])
         else:
             merged.append(current)
             current = next_entity.copy()
-
     merged.append(current)
     return merged
 
 # ==========================================
-# 2. NAVIGATION SIDEBAR
+# 3. FILTRACE VĚT (SMART FILTER)
+# ==========================================
+
+def filter_text_smartly(text, ner_results):
+    """
+    Vezme celý text a výsledky NERu.
+    Vrátí pouze ty věty, které obsahují alespoň jednu entitu.
+    """
+    sentence_spans = []
+    for match in re.finditer(r'[^.!?]+[.!?]', text):
+        sentence_spans.append((match.start(), match.end(), match.group()))
+    
+    if not sentence_spans and text:
+        sentence_spans.append((0, len(text), text))
+
+    relevant_sentences = []
+    
+    for s_start, s_end, s_text in sentence_spans:
+        has_entity = False
+        for ent in ner_results:
+            if ent['start'] >= s_start and ent['end'] <= s_end:
+                has_entity = True
+                break
+        
+        if has_entity:
+            relevant_sentences.append(s_text.strip())
+
+    clean_text = " ".join(relevant_sentences)
+    # Pojistka: Limit pro GLiREL
+    return clean_text[:3000] 
+
+# ==========================================
+# 4. GLIREL LOGIKA (CLEAN & ROBUST)
+# ==========================================
+
+def align_and_predict_relations(glirel_model, text, ner_results, threshold=0.4):
+    if not glirel_model: return []
+    
+    tokens = text.split()
+    token_spans = []
+    curr = 0
+    for t in tokens:
+        start = text.find(t, curr)
+        if start == -1: start = curr
+        end = start + len(t)
+        token_spans.append((start, end))
+        curr = end
+
+    glirel_ner = []
+    token_to_full_entity = {} 
+    
+    for ent in ner_results:
+        c_start, c_end = ent['start'], ent['end']
+        full_name = text[c_start:c_end].strip()
+        t_start, t_end = -1, -1
+        for i, (ts, te) in enumerate(token_spans):
+            if ts >= c_start and t_start == -1: t_start = i
+            if te <= c_end: t_end = i
+        
+        if t_start != -1 and t_end != -1:
+            glirel_ner.append([t_start, t_end, ent['entity_group'], full_name])
+            for t_idx in range(t_start, t_end + 1):
+                token_to_full_entity[t_idx] = full_name
+
+    if not glirel_ner: return []
+
+    labels = [
+        "uses", "targets", "communicates_with", "drops", 
+        "located_at", "attributed_to", "exploits", 
+        "compromises", "downloads", "resolves_to", "variant_of"
+    ]
+
+    try:
+        relations = glirel_model.predict_relations(
+            tokens, labels, threshold=threshold, ner=glirel_ner, top_k=3
+        )
+    except Exception as e:
+        st.error(f"GLiREL Error: {e}")
+        return []
+
+    # Pomocná funkce na čištění textu (odstraní [], Unknown, prázdné stringy)
+    def clean_entity_text(raw_val):
+        if raw_val is None: return None
+        if isinstance(raw_val, list):
+            if not raw_val: return None
+            raw_val = " ".join([str(x) for x in raw_val])
+        text_val = str(raw_val).strip()
+        if text_val in ["", "[]", "['']", "Unknown", "None"]: return None
+        return text_val
+
+    best_relations = {}
+    for rel in relations:
+        head_idx = rel['head_pos'][0]
+        tail_idx = rel['tail_pos'][0]
+        
+        raw_head = token_to_full_entity.get(head_idx, rel.get('head_text'))
+        raw_tail = token_to_full_entity.get(tail_idx, rel.get('tail_text'))
+
+        head = clean_entity_text(raw_head)
+        tail = clean_entity_text(raw_tail)
+
+        if head and tail and head != tail:
+            current_score = rel['score']
+            relation_label = rel['label']
+            pair = sorted([head, tail]) 
+            unique_key = (pair[0], pair[1], relation_label)
+
+            if unique_key not in best_relations:
+                best_relations[unique_key] = {
+                    "source": head, "target": tail, "relation": relation_label, "confidence": current_score
+                }
+            else:
+                if current_score > best_relations[unique_key]['confidence']:
+                    best_relations[unique_key] = {
+                        "source": head, "target": tail, "relation": relation_label, "confidence": current_score
+                    }
+            
+    return list(best_relations.values())
+
+# ==========================================
+# 5. UI APLIKACE
 # ==========================================
 
 with st.sidebar:
     st.title("🧭 Navigation")
-    page_selection = st.radio("Go to:", ["CTI Analyzer", "Visualizations"])
+    page = st.radio("Go to:", ["Analyzer", "Visualizations"])
     st.markdown("---")
-
-# ==========================================
-# 3. PAGE 1: CTI ANALYZER
-# ==========================================
-
-if page_selection == "CTI Analyzer":
     
-    with st.sidebar:
-        st.subheader("⚙️ Analyzer Configuration")
-        api_status = st.empty()
-        try:
-            r = requests.get("http://localhost:8000/")
-            if r.status_code == 200:
-                api_status.success("🟢 API System: Online")
-                st.caption(f"Model: {r.json().get('model')}")
-        except:
-            api_status.error("🔴 API System: Offline")
+    if page == "Analyzer":
+        st.subheader("⚙️ Settings")
+        confidence_threshold = st.slider(
+            "Relation Confidence (%)", min_value=0, max_value=100, value=59, 
+            help="Zobrazí jen vztahy, kde si je model jistý na více než X %."
+        )
 
-        confidence_threshold = st.slider("Minimum Confidence (%)", 0, 100, 50)
-        st.info("ℹ️ Model sensitivity setting for entity detection.")
-
-    st.title("CTI Threat Intelligence Platform")
-    st.markdown(f"""
-    **Version:** 1.0 | **Engine:** SecureModernBERT
-    """)
-    st.divider()
-
-    with st.spinner('Loading model...'):
-        try:
-            nlp_pipeline = load_model()
-        except Exception as e:
-            st.error(f"Error: {e}")
-            st.stop()
+if page == "Analyzer":
+    st.title("CTI Analyzer")
+    
+    with st.spinner("Loading models..."):
+        ner_pipe = load_ner_model()
 
     col1, col2 = st.columns([1, 2])
-
+    
     with col1:
-        st.subheader("📂 Data Input")
-        uploaded_file = st.file_uploader("Upload PDF", type=["pdf"])
-        manual_text = st.text_area("Paste text:", height=300, disabled=(uploaded_file is not None))
-
-        text_to_analyze = ""
+        st.subheader("📂 Input")
+        uploaded_file = st.file_uploader("Upload PDF Report", type=["pdf"])
+        
+    with col2:
+        # ZMĚNA ZDE: NOVÝ DEFAULT TEXT
+        default_text = r"""Lazarus Group, often linked to the North Korean government, has been observed targeting the financial sector and cryptocurrency exchanges in Japan. The threat actor uses AppleJeus malware to infiltrate networks. The malware was found located at C:\Windows\Temp\update.exe. Security researchers attributed this campaign to Hidden Cobra. In a recent incident, Lazarus Group also targeted Sony Pictures."""        
         if uploaded_file:
             with st.spinner("Reading PDF..."):
-                text_to_analyze = extract_text_from_pdf(uploaded_file)
-                if text_to_analyze: st.success(f"PDF loaded: {len(text_to_analyze)} characters.")
+                txt = extract_text_from_pdf(uploaded_file)
+                st.info(f"Loaded {len(txt)} characters from PDF.")
+                st.text_area("Preview", value=txt[:500] + "...", height=150, disabled=True)
         else:
-            text_to_analyze = manual_text
+            txt = st.text_area("Or Paste Text Here", value=default_text, height=150)
 
-        analyze_button = st.button("Analyze", type="primary")
+    st.divider()
+    if st.button("Analyze", type="primary"):
+        if not txt.strip():
+            st.warning("Please enter some text or upload a PDF.")
+        else:
+            with st.status("Running analysis...") as status:
+                
+                # 1. NER - SCAN CELÉHO DOKUMENTU
+                status.write("1. Scanning full document for Entities...")
+                full_raw_ents = analyze_ner_batched(ner_pipe, txt)
+                
+                # 2. FILTRACE TEXTU
+                status.write("2. Selecting key sentences...")
+                optimized_text = filter_text_smartly(txt, full_raw_ents)
+                if not optimized_text: optimized_text = txt[:2000]
+                
+                st.info(f"Text optimized from {len(txt)} to {len(optimized_text)} chars.")
 
-        if torch.cuda.is_available():
-            st.caption(f"🚀 GPU Acceleration Active: {torch.cuda.get_device_name(0)}")
+                # 3. RE-ALIGNMENT
+                status.write("3. Re-aligning entities...")
+                final_raw_ents = analyze_ner_batched(ner_pipe, optimized_text)
+                final_ents = merge_close_entities(final_raw_ents, optimized_text)
+                
+                # 4. GLIREL
+                status.write("4. Extracting Relations...")
+                glirel = load_glirel_model()
+                threshold_float = confidence_threshold / 100.0
+                rels = align_and_predict_relations(glirel, optimized_text, final_ents, threshold=threshold_float)
+                
+                status.update(label="Done!", state="complete")
 
-    with col2:
-        if analyze_button and text_to_analyze.strip():
-            progress_bar = st.progress(0, text="Starting analysis...")
+            # Uložení výsledků
+            df_ents = pd.DataFrame([{
+                "Entity": optimized_text[e['start']:e['end']], 
+                "Type": e['entity_group'], 
+                "Confidence": e['score']
+            } for e in final_ents])
             
-            try:
-                progress_bar.progress(20, text="Running AI model (Batch Processing)...")
-                raw_results = analyze_long_text_batched(nlp_pipeline, text_to_analyze, batch_size=8)
+            # Konverze NER dat na JSON string pro download
+            ner_json = df_ents.to_json(orient="records", indent=4)
+
+            # Čistění duplicit ve vztazích
+            df_rels = pd.DataFrame(rels)
+            if not df_rels.empty:
+                df_rels = df_rels.drop_duplicates(subset=["source", "target", "relation"])
+
+            st.session_state['data'] = df_ents
+            st.session_state['rels'] = df_rels
+
+            c1, c2 = st.columns(2)
+            with c1:
+                st.subheader(f"Entities ({len(df_ents)})")
+                st.dataframe(df_ents, use_container_width=True)
                 
-                progress_bar.progress(80, text="Cleaning results...")
-                results = merge_close_entities(raw_results, text_to_analyze)
+                # --- TLAČÍTKO PRO DOWNLOAD JSON ---
+                st.download_button(
+                    label="📥 Download NER JSON",
+                    data=ner_json,
+                    file_name="ner_entities.json",
+                    mime="application/json"
+                )
+                # ----------------------------------
                 
-                progress_bar.progress(100, text="Done!")
-                progress_bar.empty()
+            with c2:
+                st.subheader(f"Relations ({len(df_rels)})")
+                st.dataframe(st.session_state['rels'], use_container_width=True)
 
-                if not results:
-                    st.info("No entities found.")
-                else:
-                    st.subheader("📝 Results")
-
-                    # --- PREPARE DATA ---
-                    unique_entities = {}
-                    full_export_data = [] 
-
-                    for res in results:
-                        raw_word = text_to_analyze[res['start']:res['end']]
-                        clean_word = raw_word.strip(" .,;:)('\"")
-                        if len(clean_word) < 2: continue
-                        
-                        score_float = float(res['score'])
-
-                        key = (clean_word, res['entity_group'])
-                        if key not in unique_entities:
-                            unique_entities[key] = score_float
-                        else:
-                            unique_entities[key] = max(unique_entities[key], score_float)
-                        
-                        full_export_data.append({
-                            "Entity": clean_word,
-                            "Type": res['entity_group'],
-                            "Confidence": score_float
-                        })
-
-                    table_data = [
-                        {"Entity": k[0], "Type": k[1], "Confidence": v}
-                        for k, v in unique_entities.items()
-                    ]
-                    df_unique = pd.DataFrame(table_data).sort_values(by=["Type", "Entity"])
-                    
-                    # --- SAVE TO SESSION STATE FOR PAGE 2 ---
-                    st.session_state['cti_data'] = df_unique
-                    st.session_state['analysis_done'] = True
-                    st.toast("Analysis saved! Go to 'Visualizations' tab.", icon="📊")
-
-                    # --- VISUALIZATION (PREVIEW) ---
-                    display_limit = 5000
-                    st.caption(f"🎨 Colored text preview (first {display_limit} characters):")
-                    
-                    visible_results = [r for r in results if r['end'] < display_limit]
-                    html_string = "<div style='line-height: 2.0; font-family: sans-serif;'>"
-                    last_idx = 0
-                    
-                    for entity in visible_results:
-                        start = entity['start']
-                        end = entity['end']
-                        label = entity['entity_group']
-                        word = text_to_analyze[start:end]
-                        
-                        html_string += text_to_analyze[last_idx:start].replace("\n", "<br>")
-                        
-                        color_map = {
-                            "MALWARE": "#ff4b4b", "ACTOR": "#ffa421", "THREAT-ACTOR": "#ffa421",
-                            "TOOL": "#1c83e1", "MITRE-TACTIC": "#800080", "INDICATOR": "#21c354",
-                            "FILEPATH": "#6c757d", "DOMAIN": "#21c354", "IP": "#21c354"
-                        }
-                        color = color_map.get(label, "#6c757d")
-                        
-                        html_string += f"<mark style='background-color: {color}; color: white; border-radius: 4px; padding: 2px 4px;'>{word} <sub style='font-size: 0.6em'>{label}</sub></mark>"
-                        last_idx = end
-                    
-                    html_string += text_to_analyze[last_idx:display_limit].replace("\n", "<br>")
-                    html_string += "</div>"
-                    
-                    with st.expander("Expand colored preview", expanded=True):
-                        st.markdown(html_string, unsafe_allow_html=True)
-                    
-                    st.divider()
-
-                    # --- TABLE ---
-                    df_display = df_unique.copy()
-                    df_display["Confidence"] = df_display["Confidence"].apply(lambda x: f"{x:.2%}")
-                    st.dataframe(df_display, use_container_width=True)
-
-                    col_exp1, col_exp2 = st.columns(2)
-                    with col_exp1:
-                        csv = df_unique.to_csv(index=False).encode('utf-8')
-                        st.download_button("📥 Download CSV", csv, 'cti_analysis.csv', 'text/csv')
-                    with col_exp2:
-                        json_str = json.dumps(full_export_data, indent=4)
-                        st.download_button("📥 Download JSON", json_str, 'cti_analysis.json', 'application/json')
-
-            except Exception as e:
-                st.error(f"Analysis error: {e}")
-
-# ==========================================
-# 4. PAGE 2: VISUALIZATIONS (UPDATED)
-# ==========================================
-
-elif page_selection == "Visualizations":
-    st.title("📊 Intelligence Dashboard")
-    
-    # Check if data exists
-    if 'cti_data' not in st.session_state or st.session_state['cti_data'].empty:
-        st.warning("⚠️ No data found. Please go to 'CTI Analyzer' and run an analysis first.")
-        st.stop()
+elif page == "Visualizations":
+    st.title("Knowledge Graph")
+    if 'data' in st.session_state and not st.session_state['data'].empty:
+        nodes, edges = [], []
+        added = set()
         
-    df_viz = st.session_state['cti_data']
-    
-    # --- COLORS MAP ---
-    type_colors = {
-        "MALWARE": "#ff4b4b", "ACTOR": "#ffa421", "THREAT-ACTOR": "#ffa421",
-        "TOOL": "#1c83e1", "MITRE-TACTIC": "#800080", "INDICATOR": "#21c354",
-        "IP": "#21c354", "DOMAIN": "#21c354", "FILEPATH": "#6c757d"
-    }
-
-    # Prepare Data for Counts
-    type_counts = df_viz['Type'].value_counts().reset_index()
-    type_counts.columns = ['Type', 'Count']
-
-    st.markdown("### 🕸️ Threat Landscape Overview")
-    
-    # Rozdělení na dva sloupce pro grafy
-    col_viz1, col_viz2 = st.columns(2)
-
-    # --- 1. POLAR BAR CHART (The "Extruded Columns" Look) ---
-    with col_viz1:
-        st.caption("Distribution of Threat Categories (Frequency)")
+        type_colors = {"MALWARE": "#ff4b4b", "ACTOR": "#ffa421", "TOOL": "#1c83e1", "IP": "#21c354"}
         
-        # Tento graf dělá ten efekt "vysunutých sloupců" na kruhu
-        fig_polar = px.bar_polar(
-            type_counts, 
-            r="Count", 
-            theta="Type", 
-            color="Type", 
-            template="plotly_dark",
-            color_discrete_map=type_colors,
-            title="Threat Frequency Radar"
-        )
-        # Úprava vzhledu
-        fig_polar.update_layout(
-            polar=dict(
-                radialaxis=dict(showticklabels=True, ticks=''),
-                angularaxis=dict(showticklabels=True)
-            ),
-            showlegend=True,
-            height=500,
-            margin=dict(t=50, b=50, l=50, r=50)
-        )
-        st.plotly_chart(fig_polar, use_container_width=True)
+        for _, row in st.session_state['data'].iterrows():
+            ent = row['Entity']
+            if ent not in added:
+                color = type_colors.get(row['Type'], "#888")
+                nodes.append(Node(id=ent, label=ent, size=20, color=color))
+                added.add(ent)
+        
+        if 'rels' in st.session_state and not st.session_state['rels'].empty:
+            for _, row in st.session_state['rels'].iterrows():
+                if row['source'] not in added:
+                    nodes.append(Node(id=row['source'], label=row['source'], size=20, color="#888"))
+                    added.add(row['source'])
+                if row['target'] not in added:
+                    nodes.append(Node(id=row['target'], label=row['target'], size=20, color="#888"))
+                    added.add(row['target'])
+                    
+                edges.append(Edge(
+                    source=row['source'], target=row['target'], label=row['relation'], 
+                    color="red", arrows="to"
+                ))
 
-    # --- 2. ENHANCED SUNBURST (Donut Style) ---
-    with col_viz2:
-        st.caption("Hierarchical Breakdown (Type -> Entity)")
-        
-        fig_sun = px.sunburst(
-            df_viz, 
-            path=['Type', 'Entity'], 
-            values='Confidence',  # Size based on confidence or you can use a fixed value like 1
-            color='Type',
-            color_discrete_map=type_colors,
-            title="Entity Hierarchy"
-        )
-        
-        # Uděláme z toho "Donut" Sunburst (díra uprostřed) - vypadá lépe
-        fig_sun.update_traces(
-            textinfo="label+percent entry", 
-            insidetextorientation='radial'
-        )
-        fig_sun.update_layout(
-            margin=dict(t=50, b=50, l=10, r=10),
-            height=500
-        )
-        
-        st.plotly_chart(fig_sun, use_container_width=True)
-
-    st.markdown("---")
-    
-    # --- 3. BAR CHART SUMMARY (Bottom) ---
-    st.subheader("📈 Detailed Statistics")
-    fig_bar = px.bar(
-        type_counts, 
-        x='Type', 
-        y='Count', 
-        color='Type', 
-        text='Count',
-        color_discrete_map=type_colors,
-        template="plotly_dark"
-    )
-    fig_bar.update_layout(height=400)
-    st.plotly_chart(fig_bar, use_container_width=True)
+        config = Config(width="100%", height=600, directed=True, physics=True)
+        agraph(nodes=nodes, edges=edges, config=config)
+    else:
+        st.warning("No data found. Please run analysis first.")
