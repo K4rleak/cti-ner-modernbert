@@ -7,3 +7,5 @@ protobuf
 pypdf
 uvicorn
 fastapi
+plotly
+streamlit-agraph
