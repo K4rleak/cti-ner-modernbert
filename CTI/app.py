@@ -26,10 +26,14 @@ def load_ner_model():
     """ Načte SecureModernBERT pro entity. """
     device = 0 if torch.cuda.is_available() else -1
     model_name = "attack-vector/SecureModernBERT-NER"
-    tokenizer = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModelForTokenClassification.from_pretrained(model_name)
-    pipe = pipeline("ner", model=model, tokenizer=tokenizer, aggregation_strategy="simple", device=device)
-    return pipe
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(model_name)
+        model = AutoModelForTokenClassification.from_pretrained(model_name)
+        pipe = pipeline("ner", model=model, tokenizer=tokenizer, aggregation_strategy="simple", device=device)
+        return pipe
+    except Exception as e:
+        st.error(f"Failed to load NER model: {e}")
+        return None
 
 @st.cache_resource
 def load_glirel_model():
@@ -132,15 +136,15 @@ def filter_text_smartly(text, ner_results):
             relevant_sentences.append(s_text.strip())
 
     clean_text = " ".join(relevant_sentences)
-    # Pojistka: Limit pro GLiREL
-    return clean_text[:3000] 
+    # ZDE JSEM ODSTRANIL LIMIT [:3000], PROTOŽE SLIDING WINDOW ZVLÁDNE VŠE
+    return clean_text 
 
 # ==========================================
-# 4. GLIREL LOGIKA (CLEAN & ROBUST)
+# 4. GLIREL LOGIKA (SLIDING WINDOW FIX)
 # ==========================================
 
 def align_and_predict_relations(glirel_model, text, ner_results, threshold=0.4):
-    if not glirel_model: return []
+    if not glirel_model or not text.strip(): return []
     
     tokens = text.split()
     token_spans = []
@@ -152,9 +156,7 @@ def align_and_predict_relations(glirel_model, text, ner_results, threshold=0.4):
         token_spans.append((start, end))
         curr = end
 
-    glirel_ner = []
-    token_to_full_entity = {} 
-    
+    global_ner_map = []
     for ent in ner_results:
         c_start, c_end = ent['start'], ent['end']
         full_name = text[c_start:c_end].strip()
@@ -163,65 +165,107 @@ def align_and_predict_relations(glirel_model, text, ner_results, threshold=0.4):
             if ts >= c_start and t_start == -1: t_start = i
             if te <= c_end: t_end = i
         
-        if t_start != -1 and t_end != -1:
-            glirel_ner.append([t_start, t_end, ent['entity_group'], full_name])
-            for t_idx in range(t_start, t_end + 1):
-                token_to_full_entity[t_idx] = full_name
+        if t_start != -1 and t_end >= t_start:
+            global_ner_map.append({
+                "t_start": t_start, "t_end": t_end,
+                "label": ent['entity_group'], "text": full_name
+            })
 
-    if not glirel_ner: return []
+    # === DEFINICE PRAVIDEL (BUSINESS LOGIC) ===
+    # Tady říkáme, jaké typy entit (NER tagy) mohou být ZDROJEM (Source) pro daný vztah.
+    # Pokud model najde vztah, který toto porušuje, zahodíme ho.
+    # Uprav si tagy ('ACTOR', 'MALWARE'...) podle toho, co přesně vrací tvůj NER model.
+    LOGIC_RULES = {
+        "targets":          ["ACTOR", "MALWARE", "TOOL"],  # Sektor nemůže útočit
+        "uses":             ["ACTOR", "MALWARE"],          # Lokace nemůže nic používat
+        "communicates_with":["IP", "URL", "DOMAIN", "MALWARE", "ACTOR"],
+        "located_at":       ["MALWARE", "FILE", "ACTOR"],  # Kde co leží
+        "attributed_to":    ["MALWARE", "TOOL", "CAMPAIGN"], # Co připisujeme komu
+        "drops":            ["MALWARE", "ACTOR"],
+    }
 
-    labels = [
-        "uses", "targets", "communicates_with", "drops", 
-        "located_at", "attributed_to", "exploits", 
-        "compromises", "downloads", "resolves_to", "variant_of"
-    ]
+    WINDOW_SIZE = 250
+    OVERLAP = 50
+    
+    all_found_relations = [] 
+    labels = list(LOGIC_RULES.keys()) + ["resolves_to", "variant_of"] # Zbytek bez pravidel
 
-    try:
-        relations = glirel_model.predict_relations(
-            tokens, labels, threshold=threshold, ner=glirel_ner, top_k=3
-        )
-    except Exception as e:
-        st.error(f"GLiREL Error: {e}")
-        return []
+    num_tokens = len(tokens)
+    
+    for i in range(0, num_tokens, WINDOW_SIZE - OVERLAP):
+        window_start = i
+        window_end = min(i + WINDOW_SIZE, num_tokens)
+        window_tokens = tokens[window_start:window_end]
+        if not window_tokens: break
 
-    # Pomocná funkce na čištění textu (odstraní [], Unknown, prázdné stringy)
-    def clean_entity_text(raw_val):
-        if raw_val is None: return None
-        if isinstance(raw_val, list):
-            if not raw_val: return None
-            raw_val = " ".join([str(x) for x in raw_val])
-        text_val = str(raw_val).strip()
-        if text_val in ["", "[]", "['']", "Unknown", "None"]: return None
-        return text_val
+        local_ner = []
+        local_idx_to_text = {}
+        local_idx_to_label = {} # Nové: Mapování indexu na Typ entity (ACTOR, IP...)
 
-    best_relations = {}
-    for rel in relations:
-        head_idx = rel['head_pos'][0]
-        tail_idx = rel['tail_pos'][0]
-        
-        raw_head = token_to_full_entity.get(head_idx, rel.get('head_text'))
-        raw_tail = token_to_full_entity.get(tail_idx, rel.get('tail_text'))
+        for ent in global_ner_map:
+            if ent["t_start"] >= window_start and ent["t_end"] < window_end:
+                local_start = ent["t_start"] - window_start
+                local_end = ent["t_end"] - window_start
+                local_ner.append([local_start, local_end, ent["label"], ent["text"]])
+                
+                for tok_idx in range(local_start, local_end + 1):
+                    local_idx_to_text[tok_idx] = ent["text"]
+                    local_idx_to_label[tok_idx] = ent["label"] # Uložíme si typ
 
-        head = clean_entity_text(raw_head)
-        tail = clean_entity_text(raw_tail)
+        if not local_ner: continue
 
-        if head and tail and head != tail:
-            current_score = rel['score']
-            relation_label = rel['label']
-            pair = sorted([head, tail]) 
-            unique_key = (pair[0], pair[1], relation_label)
+        try:
+            relations = glirel_model.predict_relations(
+                window_tokens, labels, threshold=threshold, ner=local_ner, top_k=3
+            )
+        except Exception:
+            continue
 
-            if unique_key not in best_relations:
-                best_relations[unique_key] = {
-                    "source": head, "target": tail, "relation": relation_label, "confidence": current_score
-                }
-            else:
-                if current_score > best_relations[unique_key]['confidence']:
-                    best_relations[unique_key] = {
-                        "source": head, "target": tail, "relation": relation_label, "confidence": current_score
-                    }
+        for rel in relations:
+            head_idx = rel['head_pos'][0]
+            tail_idx = rel['tail_pos'][0]
             
-    return list(best_relations.values())
+            head_text = local_idx_to_text.get(head_idx)
+            tail_text = local_idx_to_text.get(tail_idx)
+            
+            # Získáme typy (NER labely) pro kontrolu pravidel
+            head_type = local_idx_to_label.get(head_idx, "UNKNOWN")
+            tail_type = local_idx_to_label.get(tail_idx, "UNKNOWN")
+            relation_name = rel['label']
+
+            # === APLIKACE PRAVIDEL (LOGIC CHECK) ===
+            # Pokud máme pravidlo pro tento vztah a typ zdroje v něm NENÍ, přeskočíme to.
+            if relation_name in LOGIC_RULES:
+                allowed_sources = LOGIC_RULES[relation_name]
+                # Kontrola: Je typ zdroje (např. SECTOR) v povoleném seznamu pro 'targets'?
+                # Pokud head_type je SECTOR a allowed je [ACTOR, MALWARE], tak to zahodíme.
+                is_valid = False
+                for allowed in allowed_sources:
+                    if allowed in head_type: # Používáme 'in' pro částečnou shodu
+                        is_valid = True
+                        break
+                
+                if not is_valid:
+                    continue # SKIP - Toto je nelogický vztah
+
+            # Čištění textu
+            def clean(val):
+                if isinstance(val, list): val = " ".join([str(x) for x in val])
+                s = str(val).strip()
+                return None if s in ["", "[]", "None", "Unknown"] else s
+
+            head = clean(head_text)
+            tail = clean(tail_text)
+
+            if head and tail and head != tail:
+                all_found_relations.append({
+                    "source": head, 
+                    "target": tail, 
+                    "relation": relation_name, 
+                    "confidence": rel['score']
+                })
+
+    return all_found_relations
 
 # ==========================================
 # 5. UI APLIKACE
@@ -235,7 +279,7 @@ with st.sidebar:
     if page == "Analyzer":
         st.subheader("⚙️ Settings")
         confidence_threshold = st.slider(
-            "Relation Confidence (%)", min_value=0, max_value=100, value=59, 
+            "Relation Confidence (%)", min_value=0, max_value=100, value=50, 
             help="Zobrazí jen vztahy, kde si je model jistý na více než X %."
         )
 
@@ -252,7 +296,6 @@ if page == "Analyzer":
         uploaded_file = st.file_uploader("Upload PDF Report", type=["pdf"])
         
     with col2:
-        # ZMĚNA ZDE: NOVÝ DEFAULT TEXT
         default_text = r"""Lazarus Group, often linked to the North Korean government, has been observed targeting the financial sector and cryptocurrency exchanges in Japan. The threat actor uses AppleJeus malware to infiltrate networks. The malware was found located at C:\Windows\Temp\update.exe. Security researchers attributed this campaign to Hidden Cobra. In a recent incident, Lazarus Group also targeted Sony Pictures."""        
         if uploaded_file:
             with st.spinner("Reading PDF..."):
@@ -269,11 +312,11 @@ if page == "Analyzer":
         else:
             with st.status("Running analysis...") as status:
                 
-                # 1. NER - SCAN CELÉHO DOKUMENTU
+                # 1. NER
                 status.write("1. Scanning full document for Entities...")
                 full_raw_ents = analyze_ner_batched(ner_pipe, txt)
                 
-                # 2. FILTRACE TEXTU
+                # 2. FILTRACE
                 status.write("2. Selecting key sentences...")
                 optimized_text = filter_text_smartly(txt, full_raw_ents)
                 if not optimized_text: optimized_text = txt[:2000]
@@ -300,13 +343,34 @@ if page == "Analyzer":
                 "Confidence": e['score']
             } for e in final_ents])
             
-            # Konverze NER dat na JSON string pro download
             ner_json = df_ents.to_json(orient="records", indent=4)
 
-            # Čistění duplicit ve vztazích
+            # Tabulka vztahů + ODSTRANĚNÍ DUPLICIT (které vznikly Sliding Window)
             df_rels = pd.DataFrame(rels)
             if not df_rels.empty:
-                df_rels = df_rels.drop_duplicates(subset=["source", "target", "relation"])
+                # 1. Seřadíme podle confidence (nejvyšší nahoře)
+                df_rels = df_rels.sort_values(by="confidence", ascending=False)
+                
+                # 2. Logika pro odstranění obousměrných duplicit
+                # (Pokud máme A->B i B->A se stejným vztahem, necháme jen toho silnějšího)
+                seen_pairs = set()
+                indices_to_keep = []
+                
+                for idx, row in df_rels.iterrows():
+                    src = row['source']
+                    tgt = row['target']
+                    rel = row['relation']
+                    
+                    # Vytvoříme klíč, který ignoruje směr (setříděná dvojice)
+                    # Takže (Lazarus, Finance) je stejný klíč jako (Finance, Lazarus)
+                    pair_key = (frozenset({src, tgt}), rel)
+                    
+                    if pair_key not in seen_pairs:
+                        seen_pairs.add(pair_key)
+                        indices_to_keep.append(idx)
+                
+                # Vyfiltrujeme dataframe
+                df_rels = df_rels.loc[indices_to_keep]
 
             st.session_state['data'] = df_ents
             st.session_state['rels'] = df_rels
@@ -316,14 +380,12 @@ if page == "Analyzer":
                 st.subheader(f"Entities ({len(df_ents)})")
                 st.dataframe(df_ents, use_container_width=True)
                 
-                # --- TLAČÍTKO PRO DOWNLOAD JSON ---
                 st.download_button(
                     label="📥 Download NER JSON",
                     data=ner_json,
                     file_name="ner_entities.json",
                     mime="application/json"
                 )
-                # ----------------------------------
                 
             with c2:
                 st.subheader(f"Relations ({len(df_rels)})")
@@ -346,15 +408,18 @@ elif page == "Visualizations":
         
         if 'rels' in st.session_state and not st.session_state['rels'].empty:
             for _, row in st.session_state['rels'].iterrows():
-                if row['source'] not in added:
-                    nodes.append(Node(id=row['source'], label=row['source'], size=20, color="#888"))
-                    added.add(row['source'])
-                if row['target'] not in added:
-                    nodes.append(Node(id=row['target'], label=row['target'], size=20, color="#888"))
-                    added.add(row['target'])
+                src, tgt = row['source'], row['target']
+                
+                # Přidání uzlů, pokud ještě nejsou (např. pokud je našel GLiREL ale ne NER)
+                if src not in added:
+                    nodes.append(Node(id=src, label=src, size=20, color="#888"))
+                    added.add(src)
+                if tgt not in added:
+                    nodes.append(Node(id=tgt, label=tgt, size=20, color="#888"))
+                    added.add(tgt)
                     
                 edges.append(Edge(
-                    source=row['source'], target=row['target'], label=row['relation'], 
+                    source=src, target=tgt, label=row['relation'], 
                     color="red", arrows="to"
                 ))
 
